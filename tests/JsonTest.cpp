@@ -5,6 +5,7 @@ import rai.serialization.test_helper;
 import rai.serialization.token_manager;
 import rai.collection.sorted_hash_array_map;
 #include <gtest/gtest.h>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -536,6 +537,71 @@ TEST(JsonInitialFieldSkipWrite, OmitWhenValueMatchesDefault) {
 
     obj.b = 5;
     EXPECT_EQ(getJsonContent(obj), "{a:1,b:5}");
+}
+
+/// @brief 通常のメンバーと、メンバーを持たない固定フィールドを組み合わせるテスト用の型。
+struct FixedFieldTestObject {
+    int value = 0;        ///< 入出力する通常のメンバー値。
+    bool enabled = false; ///< null で指定し、省略時は false になるフラグ。
+
+    /// @brief 必須フィールドの定義を返す。
+    const ObjectSerializer& serializer() const {
+        static const auto enabledConverter = getFixedValueConverter(nullptr, true);
+        static const auto fields =
+            getFieldSet(getRequiredFixedField<FixedFieldTestObject>("operand1", nullptr),
+                getRequiredFixedField<FixedFieldTestObject>("tag", "required"),
+                getRequiredField(&FixedFieldTestObject::value, "value"),
+                getDefaultOmittedField(
+                    &FixedFieldTestObject::enabled, "enabled", false, enabledConverter));
+        return fields;
+    }
+};
+
+//! nullと文字列の固定フィールドを通常のメンバーと一緒に読み書きできることを確認する。
+TEST(JsonRequiredFixedField, ReadsAndWritesFixedFields) {
+    FixedFieldTestObject obj;
+    readJsonString(R"({value:42,tag:"required",operand1:null})", obj);
+    EXPECT_EQ(obj.value, 42);
+    EXPECT_EQ(getJsonContent(obj), R"({operand1:null,tag:"required",value:42})");
+}
+
+//! null によるフラグ指定と既定値の省略を組み合わせて読み書きする。
+TEST(JsonFixedValueField, MapsNullToTrueAndMissingToFalse) {
+    constexpr auto withEnabled = R"({operand1:null,tag:"required",value:42,enabled:null})";
+    constexpr auto withoutEnabled = R"({operand1:null,tag:"required",value:42})";
+    FixedFieldTestObject obj;
+    readJsonString(withEnabled, obj);
+    EXPECT_TRUE(obj.enabled);
+    EXPECT_EQ(getJsonContent(obj), withEnabled);
+
+    readJsonString(withoutEnabled, obj);
+    EXPECT_FALSE(obj.enabled);
+    EXPECT_EQ(getJsonContent(obj), withoutEnabled);
+}
+
+//! 固定フィールドが欠落した入力を拒否することを確認する。
+TEST(JsonRequiredFixedField, RejectsMissingFields) {
+    FixedFieldTestObject obj;
+    EXPECT_THROW(readJsonString(R"({tag:"required",value:42})", obj), std::runtime_error);
+    EXPECT_THROW(readJsonString(R"({operand1:null,value:42})", obj), std::runtime_error);
+}
+
+//! 固定値と異なる入力を拒否することを確認する。
+TEST(JsonRequiredFixedField, RejectsIncorrectValues) {
+    FixedFieldTestObject obj;
+    EXPECT_THROW(
+        readJsonString(R"({operand1:false,tag:"required",value:42})", obj), std::runtime_error);
+    EXPECT_THROW(
+        readJsonString(R"({operand1:null,tag:"other",value:42})", obj), std::runtime_error);
+}
+
+//! 同じ固定値が指定されても、固定フィールドの重複を拒否することを確認する。
+TEST(JsonRequiredFixedField, RejectsDuplicateFields) {
+    FixedFieldTestObject obj;
+    EXPECT_THROW(readJsonString(R"({operand1:null,tag:"required",operand1:null,value:42})", obj),
+        std::runtime_error);
+    EXPECT_THROW(readJsonString(R"({operand1:null,tag:"required",tag:"required",value:42})", obj),
+        std::runtime_error);
 }
 
 // ********************************************************************************
@@ -1075,9 +1141,10 @@ struct RecordingFormatIssueSink : FormatIssueSink {
     }
 };
 
-template <typename T>
-void readJsonStringWithIssueSink(const std::string& jsonText, T& out, FormatIssueSink& issueSink) {
-    std::string buffer = jsonText;
+//! JSON文字列から構築したパーサーで、指定された読み取りを実行する。
+template <typename Read>
+void readWithJsonParser(
+    std::string buffer, Read read, FormatIssueSink& issueSink = defaultFormatIssueSink()) {
     constexpr std::size_t aheadSize = 8;
     buffer.reserve(buffer.size() + aheadSize);
     ReadingAheadBuffer inputSource(std::move(buffer), aheadSize);
@@ -1088,7 +1155,13 @@ void readJsonStringWithIssueSink(const std::string& jsonText, T& out, FormatIssu
     tokenizer.tokenize();
 
     JsonParser parser(tokenManager, FormatContext{}, issueSink);
-    readJsonObject(parser, out);
+    read(parser);
+}
+
+template <typename T>
+void readJsonStringWithIssueSink(const std::string& jsonText, T& out, FormatIssueSink& issueSink) {
+    readWithJsonParser(
+        jsonText, [&](JsonParser& parser) { readJsonObject(parser, out); }, issueSink);
 }
 
 TEST(JsonFormatIssueSinkTest, UnknownKeyCollectionUsesSink) {
@@ -1130,6 +1203,84 @@ TEST(JsonFormatIssueSinkTest, RecoverableValueErrorSkipsCurrentValue) {
 TEST(JsonFormatIssueSinkTest, RecoverableValueErrorThrowsByDefault) {
     A out;
     EXPECT_THROW(readJsonString("{w:true,x:\"bad\"}", out), std::runtime_error);
+}
+
+//! 文字の読み取りから回復したときに出力値を保ち、続く文字を読み取れることを確認する。
+TEST(JsonFormatIssueSinkTest, CharacterReadsPreserveValuesOnRecovery) {
+    RecordingFormatIssueSink issueSink;
+    issueSink.continueOnError = true;
+    readWithJsonParser(
+        R"([null,"too long",{nested:[null]},"S","U","W"])",
+        [](JsonParser& parser) {
+            parser.startArray();
+            signed char signedValue = 's';
+            unsigned char unsignedValue = 'u';
+            wchar_t wideValue = L'w';
+
+            parser.readTo(signedValue);
+            parser.readTo(unsignedValue);
+            parser.readTo(wideValue);
+            EXPECT_EQ(signedValue, 's');
+            EXPECT_EQ(unsignedValue, 'u');
+            EXPECT_EQ(wideValue, L'w');
+            EXPECT_EQ(parser.recoveryCount(), 3u);
+
+            parser.readTo(signedValue);
+            parser.readTo(unsignedValue);
+            parser.readTo(wideValue);
+            EXPECT_EQ(signedValue, 'S');
+            EXPECT_EQ(unsignedValue, 'U');
+            EXPECT_EQ(wideValue, L'W');
+            parser.endArray();
+        },
+        issueSink);
+    EXPECT_EQ(issueSink.errors,
+        (std::vector<std::string>{"JsonParser: expected string",
+            "JsonParser: expected single character string", "JsonParser: expected string"}));
+}
+
+//! null を1トークン消費して、配列の次の値へ進むことを確認する。
+TEST(JsonParserNullTest, ConsumesSingleNullToken) {
+    readWithJsonParser("[null,7]", [](JsonParser& parser) {
+        parser.startArray();
+        std::nullptr_t value = nullptr;
+        parser.readTo(value);
+
+        int next = 0;
+        parser.readTo(next);
+        EXPECT_EQ(next, 7);
+        parser.endArray();
+    });
+}
+
+//! 既定の Sink では、型不一致の値を消費せずに例外を送出する。
+TEST(JsonParserNullTest, RejectsNonNullTokenByDefault) {
+    readWithJsonParser(R"("null")", [](JsonParser& parser) {
+        std::nullptr_t value = nullptr;
+        EXPECT_THROW(parser.readTo(value), std::runtime_error);
+        EXPECT_EQ(parser.nextTokenType(), JsonTokenType::String);
+    });
+}
+
+//! 回復を許可したときは、型不一致の値全体を読み飛ばす。
+TEST(JsonParserNullTest, SkipsNonNullValueWhenRecoveryIsAllowed) {
+    RecordingFormatIssueSink issueSink;
+    issueSink.continueOnError = true;
+    readWithJsonParser(
+        "[{nested:[null]},7]",
+        [](JsonParser& parser) {
+            parser.startArray();
+            std::nullptr_t value = nullptr;
+            parser.readTo(value);
+            EXPECT_EQ(parser.recoveryCount(), 1u);
+
+            int next = 0;
+            parser.readTo(next);
+            EXPECT_EQ(next, 7);
+            parser.endArray();
+        },
+        issueSink);
+    EXPECT_EQ(issueSink.errors, std::vector<std::string>{"JsonParser: expected null"});
 }
 
 // ********************************************************************************

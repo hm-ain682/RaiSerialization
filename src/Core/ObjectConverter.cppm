@@ -2,8 +2,10 @@
 /// @brief JSONの値変換コンバータ群を提供する。
 
 module;
+#include <cassert>
 #include <memory>
 #include <concepts>
+#include <cstddef>
 #include <type_traits>
 #include <utility>
 #include <string>
@@ -154,6 +156,65 @@ private:
 template <typename T, typename Serializer>
 constexpr auto getObjectSerializerConverter(const Serializer& serializer) {
     return ObjectSerializerConverter<T, Serializer>{serializer};
+}
+
+/// @brief 指定したトークン種別と固定値に一致する JSON を、一つの C++ 値に対応付ける。
+/// @tparam T 呼び出し側の C++ 値の型。
+/// @tparam JsonValue JsonParser::readTo で読み込んで比較する JSON 値の型。
+template <typename T, typename JsonValue>
+    requires std::copyable<T> && std::equality_comparable<T> &&
+             std::copy_constructible<JsonValue> && std::equality_comparable<JsonValue> &&
+             requires(JsonParser& parser, JsonValue& value) { parser.readTo(value); }
+class FixedValueConverter {
+public:
+    using Value = T;
+
+    /// @param tokenType jsonValue の書き出しが生成する先頭の JSON トークン種別。
+    /// @param jsonValue 読み取り時に比較し、書き出し時に使う固定値。
+    /// @param value JSON の固定値に対応する C++ 値。
+    constexpr FixedValueConverter(JsonTokenType tokenType, JsonValue jsonValue, Value value)
+        : tokenType_(tokenType), jsonValue_(std::move(jsonValue)), value_(std::move(value)) {}
+
+    //! トークン種別と固定値を検証し、対応する C++ 値を設定する。
+    std::size_t read(JsonParser& parser, Value& out) const {
+        if (parser.nextTokenType() != tokenType_) {
+            throw std::runtime_error("Unexpected JSON token for fixed value");
+        }
+        parser.readTo(parsed);
+        out = value_;
+        return parser.nextPosition();
+    }
+
+    //! 対応する C++ 値を固定の JSON 値として書き出す。
+    void write(JsonWriter& writer, const Value& value) const {
+        if (value != value_) {
+            throw std::runtime_error("Value does not match the fixed converter value");
+        }
+        if constexpr (std::same_as<JsonValue, std::nullptr_t>) {
+            writer.null();
+        }
+        else {
+            writer.writeObject(jsonValue_);
+        }
+    }
+
+private:
+    JsonTokenType tokenType_; ///< 入力に要求する JSON トークンの種別。
+    JsonValue jsonValue_;     ///< 入出力に使う固定の JSON 値。
+    Value value_;             ///< JSON の固定値に対応する C++ 値。
+};
+
+//! JSON の null と指定した C++ 値を対応付ける。
+template <typename T>
+constexpr auto getFixedValueConverter(std::nullptr_t, T value) {
+    return FixedValueConverter<T, std::nullptr_t>(JsonTokenType::Null, nullptr, std::move(value));
+}
+
+//! JSON の固定文字列をコピーし、指定した C++ 値に対応付ける。
+template <typename T>
+constexpr auto getFixedValueConverter(std::string_view jsonValue, T value) {
+    return FixedValueConverter<T, std::string>(
+        JsonTokenType::String, std::string(jsonValue), std::move(value));
 }
 
 /// @brief serializer()メンバー関数を持つかどうかを判定するconcept。
@@ -715,20 +776,119 @@ concept IsStdVariant = requires {
     typename std::variant_size<T>::type;
 };
 
-/// @brief std::variant の要素ごとの変換方法。独自型を扱う場合はこれを継承してカスタマイズする。
-/// @tparam Variant std::variant 型
-template <typename Variant>
-struct VariantElementConverter : TokenConverter<Variant> {
-    static_assert(IsStdVariant<Variant>,
-        "VariantElementConverter requires Variant to be a std::variant");
+/// @brief JSON 値の先頭トークンと、一つの variant 選択肢の変換器を結び付ける登録。
+template <typename Converter>
+    requires IsObjectConverter<Converter, typename Converter::Value>
+struct VariantConverterEntry {
+    using Value = typename Converter::Value;
+
+    JsonTokenType tokenType; ///< 読み込み時に選択肢を識別する先頭トークン。
+    Converter converter;     ///< 選択肢の値を読み書きする変換器。
+};
+
+//! 選択肢の変換器を保持する登録を作る。選択肢の型は Converter::Value から決まる。
+template <typename Converter>
+constexpr auto makeVariantConverterEntry(JsonTokenType tokenType, Converter converter) {
+    return VariantConverterEntry<Converter>{tokenType, std::move(converter)};
+}
+
+/// @brief 既定または登録済みの変換器で variant の選択肢を読み書きする。
+/// @tparam Variant 変換する std::variant 型。
+/// @tparam Converters 登録する変換器の型。空の場合、既定のトークン処理を派生型で拡張できる。
+template <IsStdVariant Variant, typename... Converters>
+class VariantElementConverter : public TokenConverter<Variant> {
+    /// @brief 選択肢ごとの変換器を登録順に保持する。
+    using Entries = std::tuple<VariantConverterEntry<Converters>...>;
+    static constexpr bool hasRegistrations = sizeof...(Converters) != 0;
+
+public:
+    using Value = Variant;
+
+    //! 型から決まる既定の変換方法を使う。
+    constexpr VariantElementConverter()
+        requires(!hasRegistrations)
+    = default;
+
+    /// @param entries 全選択肢に対応する登録。選択肢はデフォルト構築とムーブ構築が可能で、
+    /// 型と先頭トークンはそれぞれ重複不可。変換器の出力は登録した先頭トークンに一致すること。
+    explicit VariantElementConverter(Entries entries)
+        requires hasRegistrations
+        : entries_(std::move(entries)) {
+        static_assert(std::same_as<Value, std::remove_cv_t<Value>>, "The variant must be mutable");
+        static_assert(sizeof...(Converters) == std::variant_size_v<Value>,
+            "Register every variant alternative");
+        static_assert(
+            (std::is_constructible_v<Value, std::in_place_type_t<typename Converters::Value>> &&
+                ...),
+            "Each registered type must be a unique, default-constructible variant alternative");
+        static_assert((std::is_move_constructible_v<typename Converters::Value> && ...),
+            "Each registered variant alternative must be move-constructible");
+        static_assert(((entryCount<typename Converters::Value> == 1) && ...),
+            "Register each variant alternative only once");
+
+#ifndef NDEBUG
+        auto tokens = std::apply(
+            [](const auto&... entry) {
+                return std::array<JsonTokenType, sizeof...(Converters)>{entry.tokenType...};
+            },
+            entries_);
+        assert(std::ranges::all_of(tokens, isValueStartToken) &&
+            "A variant converter entry must start with a JSON value");
+        std::ranges::sort(tokens);
+        assert(std::ranges::adjacent_find(tokens) == tokens.end() &&
+            "Duplicate variant converter token");
+#endif
+    }
+
+    //! 値を開始できるトークンだけを読み込みの判別に使う。
+    static constexpr bool isValueStartToken(JsonTokenType tokenType) {
+        switch (tokenType) {
+        case JsonTokenType::Null:
+        case JsonTokenType::Bool:
+        case JsonTokenType::Integer:
+        case JsonTokenType::Number:
+        case JsonTokenType::String:
+        case JsonTokenType::StartObject:
+        case JsonTokenType::StartArray:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    //! 登録済みトークンの値を読み取り、変換が成功した後で選択肢を置き換える。
+    std::size_t read(JsonParser& parser, Value& out) const
+        requires hasRegistrations
+    {
+        const auto tokenType = parser.nextTokenType();
+        std::size_t endPosition = 0;
+        const auto readIfMatching = [&](const auto& entry) {
+            if (entry.tokenType != tokenType) {
+                return false;
+            }
+            using Alternative = typename std::remove_cvref_t<decltype(entry)>::Value;
+            Alternative value{};
+            endPosition = entry.converter.read(parser, value);
+            out.template emplace<Alternative>(std::move(value));
+            return true;
+        };
+        const bool matched = std::apply(
+            [&](const auto&... entry) { return (readIfMatching(entry) || ...); }, entries_);
+        if (!matched) {
+            throw std::runtime_error("No variant converter registered for this JSON token");
+        }
+        return endPosition;
+    }
 
     /// @brief Null トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readNull(JsonParser& parser) const {
+    Variant readNull(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         (void)parser;
         if constexpr (canAssignNullptr()) {
-            return Variant{ nullptr };
+            return Variant{nullptr};
         }
         throw std::runtime_error("Null is not supported in variant");
     }
@@ -736,11 +896,13 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief Bool トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readBool(JsonParser& parser) const {
+    Variant readBool(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         if constexpr (canAssign<bool>()) {
             bool value{};
             parser.readTo(value);
-            return Variant{ value };
+            return Variant{value};
         }
         throw std::runtime_error("Bool is not supported in variant");
     }
@@ -748,11 +910,13 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief Integer トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readInteger(JsonParser& parser) const {
+    Variant readInteger(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         if constexpr (canAssign<int>()) {
             int value{};
             parser.readTo(value);
-            return Variant{ value };
+            return Variant{value};
         }
         throw std::runtime_error("Integer is not supported in variant");
     }
@@ -760,11 +924,13 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief Number トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readNumber(JsonParser& parser) const {
+    Variant readNumber(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         if constexpr (canAssign<double>()) {
             double value{};
             parser.readTo(value);
-            return Variant{ value };
+            return Variant{value};
         }
         throw std::runtime_error("Number is not supported in variant");
     }
@@ -772,11 +938,13 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief String トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readString(JsonParser& parser) const {
+    Variant readString(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         if constexpr (canAssign<std::string>()) {
             std::string value{};
             parser.readTo(value);
-            return Variant{ std::move(value) };
+            return Variant{std::move(value)};
         }
         throw std::runtime_error("String is not supported in variant");
     }
@@ -784,7 +952,9 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief StartArray トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readStartArray(JsonParser& parser) const {
+    Variant readStartArray(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         (void)parser;
         throw std::runtime_error("Array is not supported in variant");
     }
@@ -792,7 +962,9 @@ struct VariantElementConverter : TokenConverter<Variant> {
     /// @brief StartObject トークンを読み取り、variant を返す。
     /// @param parser 読み取り元の JsonParser
     /// @return 読み取った値
-    Variant readStartObject(JsonParser& parser) const {
+    Variant readStartObject(JsonParser& parser) const
+        requires(!hasRegistrations)
+    {
         bool found = false;
         Variant out{};
         [&]<std::size_t... I>(std::index_sequence<I...>) {
@@ -804,7 +976,8 @@ struct VariantElementConverter : TokenConverter<Variant> {
                     found = true;
                 }
                 return 0;
-            }())), ...);
+            }())),
+                ...);
         }(std::make_index_sequence<std::variant_size_v<Variant>>{});
 
         if (!found) {
@@ -813,48 +986,75 @@ struct VariantElementConverter : TokenConverter<Variant> {
         return out;
     }
 
-    /// @brief Variant 値を JSON に書き出す。
-    /// @param writer 書き込み先の JsonWriter
-    /// @param value 書き込む値
-    void write(
-        JsonWriter& writer, const Variant& value) const {
-        std::visit([&](const auto& inner) {
-            this->write(writer, inner);
-        }, value);
+    //! 現在の選択肢を、既定または登録済みの変換器で書き出す。
+    void write(JsonWriter& writer, const Value& value) const {
+        assert(!value.valueless_by_exception());
+        // 添字で選ぶことで、const 修飾だけが異なる選択肢も区別できる。
+        static constexpr auto writers = []<std::size_t... Index>(std::index_sequence<Index...>) {
+            return std::array{&VariantElementConverter::template writeAlternative<Index>...};
+        }(std::make_index_sequence<std::variant_size_v<Value>>{});
+        writers[value.index()](*this, writer, value);
     }
 
-    template<typename T>
-    void write(JsonWriter& writer, const T& value) const {
+    //! 個々の選択肢を書き出す既定処理。派生型でも使用できる。
+    template <typename T>
+    void write(JsonWriter& writer, const T& value) const
+        requires(!hasRegistrations)
+    {
         static const auto& conv = getConverter<std::remove_cvref_t<T>>();
         conv.write(writer, value);
     }
+
+protected:
+    using TokenConverter<Variant>::read;
+
 private:
     static constexpr bool canAssignNullptr() noexcept {
         using Null = std::nullptr_t;
         return []<size_t... I>(std::index_sequence<I...>) {
-            return (std::is_assignable_v<
-                typename std::variant_alternative_t<I, Variant>&,
-                Null
-            > || ...);
+            return (std::is_assignable_v<typename std::variant_alternative_t<I, Variant>&, Null> ||
+                    ...);
         }(std::make_index_sequence<std::variant_size_v<Variant>>{});
     }
-private:
-    template<class T>
+    template <class T>
     static constexpr bool canAssign() noexcept {
         using U = std::remove_cvref_t<T>;
         return []<size_t... I>(std::index_sequence<I...>) {
-            return (std::is_same_v<U, std::remove_cvref_t<
-                typename std::variant_alternative_t<I, Variant>>>
-                || ...);
+            return (std::is_same_v<U,
+                        std::remove_cvref_t<typename std::variant_alternative_t<I, Variant>>> ||
+                    ...);
         }(std::make_index_sequence<std::variant_size_v<Variant>>{});
     }
+
+    /// @brief 同じ選択肢への登録数。すべての選択肢で一件に制限する。
+    template <typename Alternative>
+    static constexpr auto entryCount =
+        (std::size_t{0} + ... + std::same_as<Alternative, typename Converters::Value>);
+
+    //! 選択肢の添字から宣言型を取り出し、対応する変換器で書き出す。
+    template <std::size_t Index>
+    static void writeAlternative(
+        const VariantElementConverter& converter, JsonWriter& writer, const Value& value) {
+        const auto& alternative = std::get<Index>(value);
+        if constexpr (hasRegistrations) {
+            using Alternative = std::variant_alternative_t<Index, Value>;
+            constexpr std::array matches{std::same_as<Alternative, typename Converters::Value>...};
+            constexpr auto entryIndex = std::ranges::find(matches, true) - matches.begin();
+            std::get<entryIndex>(converter.entries_).converter.write(writer, alternative);
+        }
+        else {
+            converter.write(writer, alternative);
+        }
+    }
+
+    Entries entries_; ///< 変換器の登録。既定変換では空の組。
 };
 
 /// @brief Variant 用の TokenDispatchConverter を構築するヘルパー（既定の要素変換器）。
 template <typename Variant>
 constexpr const auto& getVariantConverter() {
-    static_assert(IsStdVariant<Variant>,
-        "getVariantConverter requires Variant to be a std::variant");
+    static_assert(
+        IsStdVariant<Variant>, "getVariantConverter requires Variant to be a std::variant");
     using ElementConverter = VariantElementConverter<Variant>;
     static TokenDispatchConverter<Variant, ElementConverter> converter(ElementConverter{});
     return converter;
@@ -863,14 +1063,20 @@ constexpr const auto& getVariantConverter() {
 /// @brief Variant 用の TokenDispatchConverter を構築するヘルパー（要素変換器指定）。
 template <typename Variant, typename ElementConverterType>
 constexpr auto getVariantConverter(ElementConverterType elementConverter) {
-    static_assert(IsStdVariant<Variant>,
-        "getVariantConverter requires Variant to be a std::variant");
+    static_assert(
+        IsStdVariant<Variant>, "getVariantConverter requires Variant to be a std::variant");
     static_assert(std::is_base_of_v<VariantElementConverter<Variant>,
-        std::remove_cvref_t<ElementConverterType>>,
+                      std::remove_cvref_t<ElementConverterType>>,
         "ElementConverterType must be derived from VariantElementConverter<Variant>");
     using ElementConverter = std::remove_cvref_t<ElementConverterType>;
     return TokenDispatchConverter<Variant, ElementConverter>(
         ElementConverter(std::move(elementConverter)));
+}
+
+//! 選択肢と登録の並び順に依存せず、登録した変換器を使う variant 変換器を作る。
+template <IsStdVariant Variant, typename... Converters>
+auto getVariantConverter(std::tuple<VariantConverterEntry<Converters>...> entries) {
+    return VariantElementConverter<Variant, Converters...>(std::move(entries));
 }
 
 /// @brief 一つの選択肢に対応する判別タグとフィールド定義。

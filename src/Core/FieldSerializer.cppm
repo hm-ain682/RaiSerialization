@@ -2,6 +2,7 @@
 /// @brief JSONフィールドの定義。構造体とJSONの相互変換を提供する。
 
 module;
+#include <cassert>
 #include <memory>
 #include <concepts>
 #include <tuple>
@@ -351,6 +352,66 @@ constexpr auto getInitialAlwaysField(MemberPtr memberPtr, const char* keyName,
     using Value = MemberPointerValueType<MemberPtr>;
     InitialAlwaysFieldOmitBehavior<Value> behavior{};
     return getField(memberPtr, keyName, converter, std::move(behavior));
+}
+
+// ********************************************************************************
+// 必須固定フィールド
+
+/// @brief 所有者のメンバーを使わず、固定値を読み書きする必須JSONフィールド。
+template <typename OwnerType, IsObjectConverter<std::monostate> Converter>
+class RequiredFixedFieldSerializer {
+public:
+    /// @brief フィールド集合で読み書きするオブジェクトの型。
+    using Owner = OwnerType;
+
+    /// @brief 固定値のコンバータを保持する。
+    /// @param keyName この定義と利用先より長寿命のJSONキー名。nullptr不可。
+    /// @param converter 固定値の検証と書き出しに使用するコンバータ。
+    explicit RequiredFixedFieldSerializer(const char* keyName, Converter converter)
+        : key(keyName), converter_(std::move(converter)) {
+        assert(keyName != nullptr);
+    }
+
+    /// @brief 入力値を検証し、固定値と異なる場合は例外を送出する。
+    void read(FormatReader& parser, Owner&) const {
+        std::monostate value;
+        converter_.read(parser, value);
+    }
+
+    /// @brief JSONキーと固定値を常に書き出す。
+    void write(FormatWriter& writer, const Owner& owner) const {
+        writer.key(key);
+        writeValue(writer, owner);
+    }
+
+    /// @brief 固定値だけを書き出す。
+    void writeValue(FormatWriter& writer, const Owner&) const {
+        converter_.write(writer, std::monostate{});
+    }
+
+    /// @brief 必須フィールドの欠落を例外として通知する。
+    void applyMissing(Owner&) const {
+        std::monostate value;
+        RequiredFieldOmitBehavior<std::monostate>{}.applyMissing(value, key);
+    }
+
+    /// @brief フィールドの検索と書き出しに使うJSONキー名。
+    const char* key;
+
+private:
+    /// @brief 固定値の検証と書き出しを行うコンバータ。
+    Converter converter_;
+};
+
+/// @brief 所有者のメンバーを使わない必須固定フィールドを作る。
+/// @tparam Owner フィールド集合で読み書きするオブジェクトの型。
+/// @param keyName 返した定義と利用先より長寿命のJSONキー名。nullptr不可。
+/// @param literal JSONのnullを表すnullptr、または固定の文字列値。
+export template <typename Owner, typename Literal>
+    requires requires(Literal literal) { getFixedValueConverter(literal, std::monostate{}); }
+auto getRequiredFixedField(const char* keyName, Literal literal) {
+    auto converter = getFixedValueConverter(literal, std::monostate{});
+    return RequiredFixedFieldSerializer<Owner, decltype(converter)>(keyName, std::move(converter));
 }
 
 // ******************************************************************************** プロパティ

@@ -3,6 +3,7 @@
 
 module;
 #include <cassert>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -200,6 +201,17 @@ public:
     }
 
     // 値読み取り
+    //! null を1トークン読み取り、out に nullptr を代入する。
+    /// @param out null の格納先。型不一致で回復する場合は変更しない。
+    void readTo(std::nullptr_t& out) {
+        if (nextIsNull()) {
+            take();
+            out = nullptr;
+            return;
+        }
+        recoverableValueError("JsonParser: expected null");
+    }
+
     void readTo(bool& out) {
         const auto& t = peekToken();
         if (std::holds_alternative<json_token_detail::BoolVal>(t.value)) {
@@ -245,120 +257,91 @@ public:
     }
 
     // @brief 文字列から1文字を読み込む
-    void readTo(char& out) {
-        const auto& t = peekToken();
-        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
-            const auto position = t.position;
-            auto str = std::get<json_token_detail::StrVal>(take().value);
-            if (str.size() == 1) {
-                out = str[0];
-                return;
-            }
-            recoverableError("JsonParser: expected single character string", position);
-            return;
-        }
-        recoverableValueError("JsonParser: expected string");
-    }
+    void readTo(char& out) { readSingleByteCharacter(out); }
 
     // @brief 文字列から1文字を読み込む（符号付き）
-    void readTo(signed char& out) {
-        char temp;
-        readTo(temp);
-        out = static_cast<signed char>(temp);
-    }
+    void readTo(signed char& out) { readSingleByteCharacter(out); }
 
     // @brief 文字列から1文字を読み込む（符号なし）
-    void readTo(unsigned char& out) {
-        char temp;
-        readTo(temp);
-        out = static_cast<unsigned char>(temp);
-    }
+    void readTo(unsigned char& out) { readSingleByteCharacter(out); }
 
     // @brief 文字列から1バイトを読み込む（UTF-8コードユニット）
-    void readTo(char8_t& out) {
-        const auto& t = peekToken();
-        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
-            const auto position = t.position;
-            auto str = std::get<json_token_detail::StrVal>(take().value);
-            if (str.size() == 1) {
-                out = static_cast<char8_t>(static_cast<unsigned char>(str[0]));
-                return;
-            }
-            recoverableError("JsonParser: expected single byte string for char8_t", position);
-            return;
-        }
-        recoverableValueError("JsonParser: expected string");
-    }
+    void readTo(char8_t& out) { readSingleByteCharacter(out); }
 
     // @brief 文字列から1コードポイントを読み込む（UTF-16）
-    void readTo(char16_t& out) {
-        const auto& t = peekToken();
-        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
-            const auto position = t.position;
-            auto str = std::get<json_token_detail::StrVal>(take().value);
-            char32_t codePoint;
-            size_t byteCount;
-            if (!decodeUtf8FirstCodePoint(str, codePoint, byteCount)) {
-                recoverableError("JsonParser: invalid UTF-8 sequence for char16_t", position);
-                return;
-            }
-            // UTF-8文字列全体が1コードポイントであることを確認
-            if (byteCount != str.size()) {
-                recoverableError("JsonParser: char16_t requires single code point (multi-character string given)", position);
-                return;
-            }
-            // BMP範囲のみサポート（入れる先が1要素しかないのでサロゲートペアには対応できない）
-            if (codePoint > 0xFFFF) {
-                recoverableError("JsonParser: char16_t does not support code points beyond BMP (U+FFFF)", position);
-                return;
-            }
-
-            out = static_cast<char16_t>(codePoint);
-            return;
-        }
-        recoverableValueError("JsonParser: expected string");
-    }
+    void readTo(char16_t& out) { readSingleCodePoint<char16_t>(out); }
 
     // @brief 文字列から1コードポイントを読み込む（UTF-32）
-    void readTo(char32_t& out) {
-        const auto& t = peekToken();
-        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
-            const auto position = t.position;
-            auto str = std::get<json_token_detail::StrVal>(take().value);
-            char32_t codePoint;
-            size_t byteCount;
-
-            if (!decodeUtf8FirstCodePoint(str, codePoint, byteCount)) {
-                recoverableError("JsonParser: invalid UTF-8 sequence for char32_t", position);
-                return;
-            }
-
-            // UTF-8文字列全体が1コードポイントであることを確認
-            if (byteCount != str.size()) {
-                recoverableError("JsonParser: char32_t requires single code point (multi-character string given)", position);
-                return;
-            }
-
-            out = codePoint;
-            return;
-        }
-        recoverableValueError("JsonParser: expected string");
-    }
+    void readTo(char32_t& out) { readSingleCodePoint<char32_t>(out); }
 
     // @brief 文字列から1文字を読み込む（ワイド文字）
     void readTo(wchar_t& out) {
-        if constexpr (sizeof(wchar_t) == 2) {
-            char16_t temp;
-            readTo(temp);
-            out = static_cast<wchar_t>(temp);
-        } else {
-            char32_t temp;
-            readTo(temp);
-            out = static_cast<wchar_t>(temp);
-        }
+        using CodeUnit = std::conditional_t<sizeof(wchar_t) == 2, char16_t, char32_t>;
+        readSingleCodePoint<CodeUnit>(out);
     }
 
 private:
+    //! 文字列の長さを検証し、1バイトの場合にだけ出力先へ直接代入する。
+    template <typename Character>
+    void readSingleByteCharacter(Character& out) {
+        constexpr auto lengthError = std::is_same_v<Character, char8_t>
+                                         ? "JsonParser: expected single byte string for char8_t"
+                                         : "JsonParser: expected single character string";
+        const auto& t = peekToken();
+        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
+            const auto position = t.position;
+            auto str = std::get<json_token_detail::StrVal>(take().value);
+            if (str.size() == 1) {
+                out = static_cast<Character>(str[0]);
+                return;
+            }
+            recoverableError(lengthError, position);
+            return;
+        }
+        recoverableValueError("JsonParser: expected string");
+    }
+
+    //! 文字列が指定したコード単位に収まる1コードポイントの場合にだけ代入する。
+    template <typename CodeUnit, typename Character>
+    void readSingleCodePoint(Character& out) {
+        constexpr bool isUtf16 = std::is_same_v<CodeUnit, char16_t>;
+        constexpr auto invalidUtf8 = isUtf16 ? "JsonParser: invalid UTF-8 sequence for char16_t"
+                                             : "JsonParser: invalid UTF-8 sequence for char32_t";
+        constexpr auto multipleCodePoints =
+            isUtf16
+                ? "JsonParser: char16_t requires single code point (multi-character string given)"
+                : "JsonParser: char32_t requires single code point (multi-character string given)";
+
+        const auto& t = peekToken();
+        if (std::holds_alternative<json_token_detail::StrVal>(t.value)) {
+            const auto position = t.position;
+            auto str = std::get<json_token_detail::StrVal>(take().value);
+            char32_t codePoint;
+            std::size_t byteCount;
+            if (!decodeUtf8FirstCodePoint(str, codePoint, byteCount)) {
+                recoverableError(invalidUtf8, position);
+                return;
+            }
+            if (byteCount != str.size()) {
+                recoverableError(multipleCodePoints, position);
+                return;
+            }
+            // UTF-16 の格納先は1コード単位なので、サロゲートペアになる値を拒否する。
+            if constexpr (isUtf16) {
+                if (codePoint > 0xFFFF) {
+                    recoverableError(
+                        "JsonParser: char16_t does not support code points beyond BMP (U+FFFF)",
+                        position);
+                    return;
+                }
+            }
+
+            out = static_cast<Character>(codePoint);
+            return;
+        }
+        recoverableValueError("JsonParser: expected string");
+    }
+
     // @brief UTF-8継続バイト（10xxxxxx）をチェックして下位6ビットを抽出
     // @return 有効な継続バイトならそのビット値（0-63）、無効なら-1
     static int decodeUtf8ContinuationByte(unsigned char byte) {

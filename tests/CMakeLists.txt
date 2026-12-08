@@ -61,6 +61,8 @@ endif()
 add_executable(RaiSerialization_JsonTest
     JsonTest.cpp
     ContainerConverterTest.cpp
+    FixedValueConverterTest.cpp
+    VariantConverterTest.cpp
     VariantObjectConverterTest.cpp)
 target_link_libraries(RaiSerialization_JsonTest PRIVATE RaiSerialization::RaiSerializationTest GTest::gtest_main)
 target_sources(RaiSerialization_JsonTest PRIVATE JsonEnumFieldTest.cpp)

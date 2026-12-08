@@ -541,6 +541,83 @@ With that prefix and an integer element converter, this input stores `10` and `2
 
 The input `[{"name": "self"}]` produces an empty container.
 
+## Fixed values and required fixed fields
+
+`getFixedValueConverter(jsonValue, value)` maps JSON `null` or an exact string to one C++ value.
+Reading any other JSON value or writing any other C++ value throws. The converter owns its string.
+Combine it with an omitted default to map a present `null` to `true` and an absent key to `false`.
+Use `getRequiredFixedField<Owner>(key, jsonValue)` when a required key carries a fixed value without
+a corresponding C++ member.
+
+For other scalar values, construct `FixedValueConverter<T, JsonValue>` with a JSON token type, a
+fixed JSON value, and the corresponding C++ value. The comparison uses the value converted by
+`JsonParser::readTo`, so choose a `JsonValue` type that represents the input without narrowing.
+The token type must match the writer output. The floating-point writer can emit `1` for `1.0`,
+which starts with an `Integer` token.
+
+```cpp
+struct Requirement {
+    bool enabled = false;
+};
+
+static const auto enabledConverter = rai::serialization::getFixedValueConverter(nullptr, true);
+static const auto fields = rai::serialization::getFieldSet(
+    rai::serialization::getRequiredFixedField<Requirement>("operand", "self"),
+    rai::serialization::getDefaultOmittedField(
+        &Requirement::enabled, "enabled", false, enabledConverter));
+```
+
+This input sets `enabled` to `true`.
+
+```json
+{"operand": "self", "enabled": null}
+```
+
+Omitting `enabled` sets it to `false`.
+
+```json
+{"operand": "self"}
+```
+
+## Variants distinguished by JSON token type
+
+`getVariantConverter<Variant>()` uses `VariantElementConverter` with converters selected from the
+alternative types. Pass entries to `getVariantConverter<Variant>(entries)` to configure that
+converter explicitly. Each entry's converter determines the C++ alternative through its `Value`
+type. Register each alternative once with a distinct starting token, in any order.
+Reading selects the converter by the next token and writing selects it by the active alternative.
+The alternatives must be default-constructible and move-constructible. Each converter must emit
+the token type it was registered for. In particular, `Integer` and `Number` distinguish `1` from
+`1.0`, and the default floating-point writer can emit `1` for `1.0`.
+
+Given a `Point` converter named `pointConverter`, this accepts the string `"self"` or a point object.
+
+```cpp
+using Operand = std::variant<std::monostate, Point>;
+using rai::serialization::FormatTokenType;
+using rai::serialization::getFixedValueConverter;
+using rai::serialization::getVariantConverter;
+using rai::serialization::makeVariantConverterEntry;
+
+const auto operandConverter = getVariantConverter<Operand>(std::tuple{
+    makeVariantConverterEntry(
+        FormatTokenType::String, getFixedValueConverter("self", std::monostate{})),
+    makeVariantConverterEntry(FormatTokenType::StartObject, pointConverter),
+});
+```
+
+This input selects `std::monostate`.
+
+```json
+"self"
+```
+
+With the `Point` fields from the quick example, this input produces `Point{1, 2}`.
+
+```json
+{"x": 1, "y": 2}
+```
+
 ## Custom read/write methods (write / read) ✍️
 If you prefer full control, implement `void write(FormatWriter&) const` and
 `std::size_t read(FormatReader&)` on your type. `read` returns the position of the
