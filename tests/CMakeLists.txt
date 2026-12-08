@@ -60,7 +60,8 @@ endif()
 # Build the more extensive tests
 add_executable(RaiSerialization_JsonTest
     JsonTest.cpp
-    ContainerConverterTest.cpp)
+    ContainerConverterTest.cpp
+    VariantObjectConverterTest.cpp)
 target_link_libraries(RaiSerialization_JsonTest PRIVATE RaiSerialization::RaiSerializationTest GTest::gtest_main)
 target_sources(RaiSerialization_JsonTest PRIVATE JsonEnumFieldTest.cpp)
 add_test(NAME RaiSerialization_JsonTest COMMAND RaiSerialization_JsonTest)

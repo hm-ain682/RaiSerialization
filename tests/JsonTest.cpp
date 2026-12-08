@@ -7,11 +7,11 @@ import rai.collection.sorted_hash_array_map;
 #include <gtest/gtest.h>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <variant>
 #include <array>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <type_traits>
 #include <map>
@@ -937,6 +937,21 @@ TEST(JsonOptionalTest, UsesCustomElementConverter) {
     readJsonString("{numberAsString:\"105\"}", out);
     ASSERT_TRUE(out.numberAsString.has_value());
     EXPECT_EQ(*out.numberAsString, 105);
+}
+
+/// @brief null を拒否し、指定された値には既存の要素変換を適用する。
+TEST(JsonOptionalTest, RejectsNullWhenDisallowed) {
+    const IntegerStringConverter elementConverter;
+    const auto converter = getOptionalConverter<std::optional<int>>(elementConverter, false);
+    std::optional<int> value = 42;
+
+    EXPECT_THROW(readJsonString("null", value, converter), std::runtime_error);
+    EXPECT_EQ(value, 42);
+    EXPECT_THROW(getJsonContent(std::optional<int>{}, converter), std::runtime_error);
+
+    readJsonString("\"105\"", value, converter);
+    EXPECT_EQ(value, 105);
+    EXPECT_EQ(getJsonContent(value, converter), "\"105\"");
 }
 
 struct NonMovableValue {

@@ -119,6 +119,9 @@ public:
         return peekToken().position;
     }
 
+    /// @brief 通知先が回復を許可した読み取りエラーの件数を返す。
+    std::size_t recoveryCount() const { return recoveryCount_; }
+
     // @brief 次のトークンの種類を返す。
     // @return 次のトークンの種類を示すJsonTokenType値
     JsonTokenType nextTokenType() const {
@@ -485,6 +488,7 @@ private:
         if (!issueSink_.recoverableError(message, position)) {
             throw std::runtime_error(std::string(message));
         }
+        ++recoveryCount_;
     }
 
     // 現在位置の値を構築できないことを Sink に通知する。
@@ -503,6 +507,7 @@ private:
     TokenManager& tokenManager_;       ///< トークン管理オブジェクトの参照
     FormatContext context_{};
     FormatIssueSink& issueSink_;
+    std::size_t recoveryCount_ = 0;    ///< 通知先が回復を許可したエラーの件数。
 };
 
 }  // namespace rai::serialization

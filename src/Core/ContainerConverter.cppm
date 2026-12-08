@@ -181,6 +181,26 @@ T readObjectRow(FormatReader& parser,
 
 // ******************************************************************************** 一般コンテナ
 
+/// @brief 配列の閉じ括弧まで、残りの要素をコンテナへ追加する。
+template <typename Container, typename ElementConverter>
+void readArrayElements(JsonParser& parser, Container& out, const ElementConverter& converter) {
+    using Element = std::remove_cvref_t<std::ranges::range_value_t<Container>>;
+    while (!parser.nextIsEndArray()) {
+        Element element{};
+        converter.read(parser, element);
+        insertContainerElement(out, std::move(element));
+    }
+}
+
+/// @brief コンテナの要素を、外側の配列を開閉せずに書き出す。
+template <typename Container, typename ElementConverter>
+void writeArrayElements(JsonWriter& writer, const Container& range,
+    const ElementConverter& converter) {
+    for (const auto& element : range) {
+        converter.write(writer, element);
+    }
+}
+
 /// @brief 一般的なコンテナ型のシリアライズ・デシリアライズを行うコンバータ。
 /// @tparam Container 対象となるコンテナ型。
 /// @tparam ElementConverter 要素変換用コンバータ型。
@@ -207,9 +227,7 @@ struct ContainerConverter {
     /// @param range シリアライズ対象コンテナ。
     void write(JsonWriter& writer, const Container& range) const {
         writer.startArray();
-        for (const auto& e : range) {
-            elementConverter_.write(writer, e);
-        }
+        writeArrayElements(writer, range, elementConverter_);
         writer.endArray();
     }
 
@@ -218,11 +236,7 @@ struct ContainerConverter {
     /// @return 復元されたコンテナ。
     std::size_t read(JsonParser& parser, Container& out) const {
         parser.startArray();
-        while (!parser.nextIsEndArray()) {
-            Element elem{};
-            elementConverter_.read(parser, elem);
-            insertContainerElement(out, std::move(elem));
-        }
+        readArrayElements(parser, out, elementConverter_);
         parser.endArray();
         return parser.nextPosition();
     }
@@ -251,6 +265,75 @@ constexpr const auto& getContainerConverter() {
 export template <typename Container, typename ElementConverter>
 constexpr auto getContainerConverter(const ElementConverter& elemConv) {
     return ContainerConverter<Container, ElementConverter>(elemConv);
+}
+
+/// @brief 配列の必須先頭要素を検査し、残りをコンテナとして読み書きするコンバーター。
+export template <IsContainer Container, typename PrefixConverter, typename ElementConverter>
+class PrefixedContainerConverter {
+public:
+    /// @brief 先頭要素を除いたコンテナの型。
+    using Value = Container;
+    /// @brief 固定の先頭要素の型。
+    using Prefix = typename PrefixConverter::Value;
+    /// @brief 先頭に続く要素の型。
+    using Element = std::remove_cvref_t<std::ranges::range_value_t<Value>>;
+
+    static_assert(IsObjectConverter<PrefixConverter, Prefix>
+        && std::default_initializable<Prefix> && std::equality_comparable<Prefix>,
+        "The array prefix must be convertible, default-initializable and equality comparable");
+    static_assert(IsObjectConverter<ElementConverter, Element>,
+        "ElementConverter must match the array element type");
+
+    /// @brief 先頭要素の変換器、必須の値、残りの要素の変換器を保持する。
+    constexpr PrefixedContainerConverter(const PrefixConverter& prefixConverter, Prefix prefix,
+        const ElementConverter& elementConverter)
+        : prefixConverter_(prefixConverter), prefix_(std::move(prefix)),
+          elementConverter_(elementConverter) {}
+
+    /// @brief 固定の値を先頭に出力し、続けてコンテナの要素を書き出す。
+    void write(JsonWriter& writer, const Value& range) const {
+        writer.startArray();
+        prefixConverter_.write(writer, prefix_);
+        writeArrayElements(writer, range, elementConverter_);
+        writer.endArray();
+    }
+
+    /// @brief 先頭要素を検査し、配列全体を読み取れた場合に後続要素で出力先を置き換える。
+    std::size_t read(JsonParser& parser, Value& out) const {
+        parser.startArray();
+        if (parser.nextIsEndArray()) {
+            throw std::runtime_error("Missing required array prefix");
+        }
+        // 回復によって値が初期値のままでも、必須の先頭要素としては受理しない。
+        const auto recoveryCount = parser.recoveryCount();
+        Prefix prefix{};
+        prefixConverter_.read(parser, prefix);
+        if (parser.recoveryCount() != recoveryCount || prefix != prefix_) {
+            throw std::runtime_error("Unexpected array prefix");
+        }
+
+        Value values{};
+        readArrayElements(parser, values, elementConverter_);
+        parser.endArray();
+        out = std::move(values);
+        return parser.nextPosition();
+    }
+
+private:
+    /// @brief 固定の先頭要素を読み書きするコンバーター。
+    PrefixConverter prefixConverter_;
+    /// @brief 読み込み時に必須とし、書き込み時に出力する値。
+    Prefix prefix_;
+    /// @brief 先頭に続く各要素を読み書きするコンバーター。
+    ElementConverter elementConverter_;
+};
+
+/// @brief 必須の先頭要素を持つ配列のコンバーターを作る。
+export template <IsContainer Container, typename PrefixConverter, typename ElementConverter>
+constexpr auto getPrefixedContainerConverter(const PrefixConverter& prefixConverter,
+    typename PrefixConverter::Value prefix, const ElementConverter& elementConverter) {
+    return PrefixedContainerConverter<Container, PrefixConverter, ElementConverter>(
+        prefixConverter, std::move(prefix), elementConverter);
 }
 
 // ******************************************************************************** 二重配列表形式

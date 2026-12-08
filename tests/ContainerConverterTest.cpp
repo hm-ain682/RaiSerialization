@@ -1,6 +1,7 @@
-// ContainerConverter/ColumnarContainerConverter/ColumnarMapConverter 専用テスト
+// コンテナ変換器の JSON テスト
 #include <gtest/gtest.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <set>
@@ -8,6 +9,9 @@
 #include <algorithm>
 #include <functional>
 #include <array>
+#include <stdexcept>
+#include <tuple>
+#include <variant>
 import rai.serialization.core;
 import rai.serialization.json;
 import rai.serialization.json_io;
@@ -163,6 +167,89 @@ TEST(JsonContainerFieldTest, ObjectElementReadWriteRoundTrip) {
     SetFieldObjectHolder original;
     original.points = {{1, 2}, {3, 4}, {5, 6}};
     testJsonRoundTrip(original, "{points:[{x:1,y:2},{x:3,y:4},{x:5,y:6}]}");
+}
+
+namespace {
+
+/// @brief 配列の先頭に必須のマーカー。
+struct PrefixedContainerSelf {
+    /// @brief Self マーカー同士は常に等しい。
+    bool operator==(const PrefixedContainerSelf&) const = default;
+};
+
+/// @brief 変換可能だが配列の先頭には使えないマーカー。
+struct PrefixedContainerOther {
+    /// @brief Other マーカー同士は常に等しい。
+    bool operator==(const PrefixedContainerOther&) const = default;
+};
+
+/// @brief Self を必須の先頭要素とし、後続の整数を vector に変換する変換器を作る。
+auto makeSelfPrefixedContainerConverter() {
+    using Prefix = std::variant<PrefixedContainerSelf, PrefixedContainerOther>;
+    static const auto prefixConverter = getVariantObjectConverter<Prefix>(std::tuple{
+        makeVariantObjectSerializerEntry<PrefixedContainerSelf>("Self"),
+        makeVariantObjectSerializerEntry<PrefixedContainerOther>("Other"),
+    });
+    return getPrefixedContainerConverter<std::vector<int>>(
+        prefixConverter, Prefix{PrefixedContainerSelf{}}, getConverter<int>());
+}
+
+} // namespace
+
+/// @brief 後続要素の有無にかかわらず先頭の Self を出力し、後続だけを読み戻す。
+TEST(JsonPrefixedContainerConverterTest, RoundTripsPrefixWithAndWithoutElements) {
+    const auto converter = makeSelfPrefixedContainerConverter();
+    testJsonRoundTrip(std::vector<int>{}, "[{type:\"Self\"}]", converter);
+    testJsonRoundTrip(std::vector<int>{1, 2}, "[{type:\"Self\"},1,2]", converter);
+}
+
+/// @brief 成功時は既存の要素を読み込んだ後続要素で置き換える。
+TEST(JsonPrefixedContainerConverterTest, ReplacesExistingElementsOnSuccess) {
+    const auto converter = makeSelfPrefixedContainerConverter();
+    std::vector<int> parsed{9};
+
+    readJsonString("[{type:\"Self\"},1,2]", parsed, converter);
+    EXPECT_EQ(parsed, (std::vector<int>{1, 2}));
+
+    readJsonString("[{type:\"Self\"}]", parsed, converter);
+    EXPECT_TRUE(parsed.empty());
+}
+
+/// @brief 先頭または後続の要素が不正な場合は既存の出力を保持する。
+TEST(JsonPrefixedContainerConverterTest, PreservesExistingElementsOnInvalidInput) {
+    const auto converter = makeSelfPrefixedContainerConverter();
+    constexpr std::array inputs{
+        "[]",
+        "[{type:\"Other\"},1]",
+        "[{type:\"Self\",extra:1}]",
+        "[{type:\"Self\"},1,\"invalid\"]",
+    };
+    const std::vector<int> previous{8, 9};
+    for (const char* input : inputs) {
+        SCOPED_TRACE(input);
+        auto parsed = previous;
+        EXPECT_THROW(readJsonString(input, parsed, converter), std::runtime_error);
+        EXPECT_EQ(parsed, previous);
+    }
+}
+
+/// @brief 型不一致を回復して得た初期値を、固定の先頭要素として受理しない。
+TEST(JsonPrefixedContainerConverterTest, RejectsRecoveredPrefix) {
+    struct ContinueOnError : FormatIssueSink {
+        /// @brief 回復可能なエラーで読み取りの継続を許可する。
+        bool recoverableError(std::string_view, std::size_t) override { return true; }
+    } issueSink;
+
+    const auto& integerConverter = getConverter<int>();
+    const auto converter = getPrefixedContainerConverter<std::vector<int>>(
+        integerConverter, 0, integerConverter);
+    std::vector<int> parsed{9};
+
+    EXPECT_THROW(readJsonString(R"(["invalid",1])", parsed, issueSink, converter),
+        std::runtime_error);
+    EXPECT_EQ(parsed, (std::vector<int>{9}));
+    readJsonString("[0,1]", parsed, issueSink, converter);
+    EXPECT_EQ(parsed, (std::vector<int>{1}));
 }
 
 // ********************************************************************************

@@ -9,6 +9,7 @@ fast, dependency-free parsing and convenient, declarative mappings between C++ t
 - Property-based field descriptors: `getProperty`, `getRequiredProperty`, `getDefaultOmittedProperty`, `getInitialOmittedProperty`, `getInitialAlwaysProperty`
 - Enum and polymorphic converters: `getEnumConverter`, `getPolymorphicConverter`, `getPolymorphicArrayConverter`
 - Polymorphic object support (single object and arrays) using type tags
+- Tagged objects for value types in `std::variant` and arrays with a required first element
 - Small, fixed-capacity sorted-hash array map for fast key lookup without heap allocations
 - Sequential/parallel JSON file loading with auto selection by file size
 
@@ -491,6 +492,55 @@ inline const auto shapeEntriesMap = std::array{
 Writing uses `typeid(*ptr)` to select the matching entry, so the pointed-to base type must be polymorphic
 (for example, declare a virtual destructor).
 
+## Variant objects and required array prefixes
+
+`getVariantObjectConverter<Variant>` reads and writes JSON objects with a string tag as their first
+field. Register each alternative once in a `std::tuple` with
+`makeVariantObjectSerializerEntry<Alternative>(tag, fields)`, using a unique tag and an
+`ObjectSerializer` for that type's remaining fields. The tuple can list the alternatives in any
+order. Reserve the tag key for the converter and omit it from the field serializers.
+
+```cpp
+using Value = std::variant<TextValue, IntegerValue>;
+static const auto entries = std::tuple{
+    rai::serialization::makeVariantObjectSerializerEntry<TextValue>("text", textFields),
+    rai::serialization::makeVariantObjectSerializerEntry<IntegerValue>("integer", integerFields)
+};
+static const auto valueConverter =
+    rai::serialization::getVariantObjectConverter<Value>(entries, "node");
+```
+
+If `textFields` and `integerFields` both define a field named `value`, these inputs select
+`TextValue` and `IntegerValue`, respectively.
+
+```json
+{"node": "text", "value": "hello"}
+```
+
+```json
+{"node": "integer", "value": 42}
+```
+
+The field serializers, tag strings, and tag key must outlive the converter. Keep the registered
+tag strings unchanged after constructing the converter, which stores their hashes.
+Use `makeVariantObjectSerializerEntry<Alternative>(tag)` for an empty alternative whose
+JSON object contains just the tag.
+To allow `null`, wrap the object converter with `getOptionalConverter<std::optional<Value>>`.
+
+`getPrefixedContainerConverter<Container>(prefixConverter, prefixValue, elementConverter)` checks
+the first element against `prefixValue` and replaces the destination with the remaining elements
+after the whole array has been read. Writing always emits the prefix, including for an empty
+container. For a prefix such as `{"name":"self"}`, register a single empty alternative with
+`makeVariantObjectSerializerEntry<Self>("self")` and pass `"name"` as the converter's tag key.
+
+With that prefix and an integer element converter, this input stores `10` and `20` in the container.
+
+```json
+[{"name": "self"}, 10, 20]
+```
+
+The input `[{"name": "self"}]` produces an empty container.
+
 ## Custom read/write methods (write / read) ✍️
 If you prefer full control, implement `void write(FormatWriter&) const` and
 `std::size_t read(FormatReader&)` on your type. `read` returns the position of the
@@ -538,8 +588,8 @@ struct CustomData {
 - `src/Core/FormatIO.cppm`: Default format aliases (`FormatReader`/`FormatWriter`) used by serializer internals.
 - `src/Json/JsonParser.cppm`: Token-based JsonParser with strong type checks and unknown-key tracking.
 - `src/Json/JsonWriter.cppm`: JSON5 writer with identifier-aware key emission and escaping.
-- `src/Core/ObjectConverter.cppm`: Converters for primitives, enums, containers, pointers, and custom types.
-- `src/Core/PolymorphicConverter.cppm`: Polymorphic converters with type tags.
+- `src/Core/ObjectConverter.cppm`: Value converters, including the token-based and tagged-object variant converters.
+- `src/Core/PolymorphicConverter.cppm`: Pointer-based polymorphic converters with type tags.
 - `src/Core/FieldSerializer.cppm`: Field descriptors and omit behaviors.
 - `src/Core/ObjectSerializer.cppm`: Field-set reflection and (de)serialization glue.
 - `src/Json/JsonIO.cppm`: High-level helpers for reading/writing strings, files, and streams.

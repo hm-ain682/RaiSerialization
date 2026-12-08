@@ -9,12 +9,14 @@ module;
 #include <string>
 #include <string_view>
 #include <stdexcept>
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <variant>
 #include <functional>
 #include <ranges>
 #include <span>
+#include <tuple>
 
 export module rai.serialization.core:object_converter;
 
@@ -224,14 +226,18 @@ struct OptionalConverter {
 
     /// @brief 要素コンバータを指定して構築する。
     /// @param converter optional の要素型に対するコンバータ。
-    constexpr explicit OptionalConverter(const ElementConverter& converter)
-        : elementConverter_(std::cref(converter)) {}
+    /// @param allowNull null と空の optional の変換を許可するか。
+    constexpr explicit OptionalConverter(const ElementConverter& converter, bool allowNull = true)
+        : elementConverter_(std::cref(converter)), allowNull_(allowNull) {}
 
     /// @brief optional値をJSONへ書き出す。
     /// @param writer 出力先ライタ。
     /// @param value 書き出す optional 値。
     void write(JsonWriter& writer, const T& value) const {
         if (!value.has_value()) {
+            if (!allowNull_) {
+                throw std::runtime_error("Cannot write an empty optional when null is forbidden");
+            }
             writer.null();
             return;
         }
@@ -243,6 +249,9 @@ struct OptionalConverter {
     /// @return 読み込んだ optional 値。
     std::size_t read(JsonParser& parser, T& out) const {
         if (parser.nextIsNull()) {
+            if (!allowNull_) {
+                throw std::runtime_error("Unexpected null for an optional value");
+            }
             parser.skipValue();
             out.reset();
             return parser.nextPosition();
@@ -253,6 +262,8 @@ struct OptionalConverter {
 private:
     /// @brief optional の要素型に対するコンバータ参照。
     std::reference_wrapper<const ElementConverterType> elementConverter_{};
+    /// @brief null と空の optional の変換を許可するか。
+    bool allowNull_;
 };
 
 /// @brief std::optional 型に対応する既定の `OptionalConverter` を作成する。
@@ -273,10 +284,12 @@ constexpr auto& getOptionalConverter() {
 /// @tparam T std::optional 型。
 /// @tparam ElementConverter 要素コンバータ型。
 /// @param elementConverter optional の要素型に対するコンバータ。
+/// @param allowNull null と空の optional の変換を許可するか。
 /// @return 要素コンバータ指定済みの OptionalConverter。
 template <typename T, typename ElementConverter>
-constexpr auto getOptionalConverter(const ElementConverter& elementConverter) {
-    return OptionalConverter<T, ElementConverter>(elementConverter);
+constexpr auto getOptionalConverter(const ElementConverter& elementConverter,
+    bool allowNull = true) {
+    return OptionalConverter<T, ElementConverter>(elementConverter, allowNull);
 }
 
 /// @brief 標準でサポートする型を判定する。
@@ -858,6 +871,195 @@ constexpr auto getVariantConverter(ElementConverterType elementConverter) {
     using ElementConverter = std::remove_cvref_t<ElementConverterType>;
     return TokenDispatchConverter<Variant, ElementConverter>(
         ElementConverter(std::move(elementConverter)));
+}
+
+/// @brief 一つの選択肢に対応する判別タグとフィールド定義。
+template <typename Alternative>
+class VariantObjectSerializerEntry {
+public:
+    /// @brief 選択肢のフィールドを、指定したシリアライザーで読み書きする登録を作る。
+    /// @param typeName 判別キーの文字列値。コンバーターより長寿命であり、構築後は変更しないこと。
+    /// @param serializer Alternative のシリアライザー。コンバーターより長寿命であり、
+    /// 判別キーをフィールドに含まないこと。
+    template <std::derived_from<ObjectSerializer> Serializer>
+    static VariantObjectSerializerEntry make(
+        std::string_view typeName, const Serializer& serializer) {
+        if constexpr (requires { typename Serializer::Owner; }) {
+            static_assert(std::same_as<typename Serializer::Owner, Alternative>,
+                "The field serializer must match the registered variant alternative");
+        }
+        return VariantObjectSerializerEntry(typeName, &serializer);
+    }
+
+    /// @brief 判別キーだけを持つオブジェクトを、状態を持たない選択肢として登録する。
+    /// @param typeName 判別キーの文字列値。`make` と同じ寿命・不変性の条件を満たすこと。
+    static VariantObjectSerializerEntry makeTagOnly(std::string_view typeName) {
+        static_assert(std::is_empty_v<Alternative>, "A tag-only alternative must be empty");
+        return VariantObjectSerializerEntry(typeName, nullptr);
+    }
+
+    /// @brief 判別キーの文字列値を返す。
+    std::string_view typeName() const { return typeName_; }
+
+    /// @brief フィールドを処理するシリアライザーを返す。タグのみの登録では nullptr。
+    const ObjectSerializer* serializer() const { return serializer_; }
+
+private:
+    /// @brief 読み込み可能な選択肢のフィールド定義を保持する。
+    VariantObjectSerializerEntry(std::string_view typeName, const ObjectSerializer* serializer)
+        : typeName_(typeName), serializer_(serializer) {
+        static_assert(std::is_default_constructible_v<Alternative>,
+            "The registered variant alternative must be default-constructible");
+        static_assert(std::is_convertible_v<Alternative*, void*>,
+            "The registered variant alternative must support mutable field access");
+    }
+
+    /// @brief 判別キーの文字列値。
+    std::string_view typeName_;
+    /// @brief フィールドを処理するシリアライザー。タグだけのオブジェクトでは nullptr。
+    const ObjectSerializer* serializer_;
+};
+
+/// @brief 選択肢の判別タグとフィールドのシリアライザーを登録する。
+/// @param typeName 判別タグ。コンバーターより長寿命であり、構築後は変更しないこと。
+/// @param serializer 選択肢のフィールド定義。コンバーターより長寿命であること。
+template <typename Alternative, std::derived_from<ObjectSerializer> Serializer>
+auto makeVariantObjectSerializerEntry(std::string_view typeName, const Serializer& serializer) {
+    return VariantObjectSerializerEntry<Alternative>::make(typeName, serializer);
+}
+
+/// @brief フィールドを持たない選択肢を判別タグだけで登録する。
+/// @param typeName 判別タグ。コンバーターより長寿命であり、構築後は変更しないこと。
+template <typename Alternative>
+auto makeVariantObjectSerializerEntry(std::string_view typeName) {
+    return VariantObjectSerializerEntry<Alternative>::makeTagOnly(typeName);
+}
+
+/// @brief 先頭の文字列タグで選択肢を判別するオブジェクト用コンバーター。
+template <IsStdVariant Variant, std::size_t N>
+class VariantObjectConverter {
+    /// @brief タグから選択肢のインデックスを引く固定長マップ。
+    using TagIndex = collection::SortedHashArrayMap<std::string_view, std::monostate, N>;
+    /// @brief 値の variant に対応する全選択肢の添字列。
+    using AlternativeIndices = std::make_index_sequence<N>;
+
+    /// @brief コンバーターが添字順に保持するフィールド定義。
+    struct Fields {
+        std::string_view typeName; ///< 判別キーの文字列値。
+        const ObjectSerializer* serializer; ///< フィールドの処理先。タグだけなら nullptr。
+    };
+
+public:
+    /// @brief 変換対象の値型。
+    using Value = Variant;
+    /// @brief 登録を検査し、選択肢のインデックス順の配列とタグ検索用の索引を作る。
+    template <typename... Alternatives>
+    explicit VariantObjectConverter(
+        const std::tuple<VariantObjectSerializerEntry<Alternatives>...>& entries,
+        const char* jsonKey)
+        : jsonKey_(jsonKey) {
+        static_assert(N == std::variant_size_v<Value> && N == sizeof...(Alternatives),
+            "Register every variant alternative");
+        std::array<bool, N> registered{};
+        std::array<std::pair<std::string_view, std::monostate>, N> tags;
+        const auto registerEntry = [&]<typename Alternative>(
+            const VariantObjectSerializerEntry<Alternative>& entry) {
+            constexpr auto index = findAlternativeIndex<Alternative>(AlternativeIndices{});
+            if (registered[index]) {
+                throw std::invalid_argument("Duplicate variant alternative registration");
+            }
+            registered[index] = true;
+            entries_[index] = {entry.typeName(), entry.serializer()};
+            tags[index] = {entry.typeName(), {}};
+        };
+        std::apply([&](const auto&... entry) { (registerEntry(entry), ...); }, entries);
+        indicesByTag_ = TagIndex(tags);
+        if (std::ranges::adjacent_find(indicesByTag_, {}, &TagIndex::FieldInfo::key)
+            != indicesByTag_.end()) {
+            throw std::invalid_argument("Duplicate variant object tag");
+        }
+    }
+
+    /// @brief 先頭の判別キーを読み、選択肢の値を復元する。
+    std::size_t read(JsonParser& parser, Value& out) const {
+        parser.startObject();
+        parser.expectKey(jsonKey_);
+        if (parser.nextTokenType() != JsonTokenType::String) {
+            throw std::runtime_error("Expected a string variant object tag");
+        }
+        std::string typeName;
+        parser.readTo(typeName);
+        const auto index = indicesByTag_.findIndex(std::string_view(typeName));
+        if (!index) {
+            throw std::runtime_error("Unknown variant object tag: " + typeName);
+        }
+
+        static constexpr auto readers = makeReaders(AlternativeIndices{});
+        auto value = readers[*index](parser, entries_[*index].serializer);
+        parser.endObject();
+        out = std::move(value);
+        return parser.nextPosition();
+    }
+
+    /// @brief 判別キーを先頭に出力し、続けて選択肢のフィールドを書き出す。
+    void write(JsonWriter& writer, const Value& value) const {
+        if (value.valueless_by_exception()) {
+            throw std::runtime_error("Cannot write a valueless variant object");
+        }
+        const auto& entry = entries_[value.index()];
+        writer.startObject();
+        writer.key(jsonKey_);
+        writer.writeObject(std::string(entry.typeName));
+        if (const auto* serializer = entry.serializer) {
+            std::visit([&](const auto& alternative) {
+                serializer->writeFields(writer, std::addressof(alternative));
+            }, value);
+        }
+        writer.endObject();
+    }
+
+private:
+    /// @brief Alternative が variant で一意になる位置をコンパイル時に取得する。
+    template <typename Alternative, std::size_t... Index>
+    static consteval std::size_t findAlternativeIndex(std::index_sequence<Index...>) {
+        constexpr std::array matches{
+            std::is_same_v<Alternative, std::variant_alternative_t<Index, Variant>>...};
+        static_assert(std::count(matches.begin(), matches.end(), true) == 1,
+            "The registered type must occur exactly once in the variant");
+        return static_cast<std::size_t>(
+            std::find(matches.begin(), matches.end(), true) - matches.begin());
+    }
+
+    /// @brief 選択肢を構築し、対応するシリアライザーでフィールドを読み込む。
+    template <std::size_t Index>
+    static Value readAlternative(JsonParser& parser, const ObjectSerializer* serializer) {
+        Value value(std::in_place_index<Index>);
+        if (serializer != nullptr) {
+            serializer->readFields(parser, std::addressof(std::get<Index>(value)));
+        }
+        return value;
+    }
+
+    /// @brief variant の添字順に並べた読み込み関数表を作る。
+    template <std::size_t... Index>
+    static constexpr auto makeReaders(std::index_sequence<Index...>) {
+        return std::array{&readAlternative<Index>...};
+    }
+
+    /// @brief 選択肢のインデックス順のフィールド定義。
+    std::array<Fields, N> entries_{};
+    /// @brief 読み込み時に使用するタグ検索の索引。
+    TagIndex indicesByTag_{};
+    /// @brief 判別キー。コンバーターより長寿命であること。
+    const char* jsonKey_;
+};
+
+/// @brief 判別キー付きオブジェクトを値型の variant に変換するコンバーターを作る。
+template <IsStdVariant Variant, typename... Alternatives>
+auto getVariantObjectConverter(
+    const std::tuple<VariantObjectSerializerEntry<Alternatives>...>& entries,
+    const char* jsonKey = "type") {
+    return VariantObjectConverter<Variant, sizeof...(Alternatives)>(entries, jsonKey);
 }
 
 }  // namespace rai::serialization
