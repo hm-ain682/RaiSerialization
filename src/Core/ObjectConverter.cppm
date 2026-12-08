@@ -180,7 +180,12 @@ public:
         if (parser.nextTokenType() != tokenType_) {
             throw std::runtime_error("Unexpected JSON token for fixed value");
         }
+        // readTo が通知先の許可を得て回復した場合は、この初期値が残る。
+        JsonValue parsed = jsonValue_;
         parser.readTo(parsed);
+        if (parsed != jsonValue_) {
+            throw std::runtime_error("Unexpected fixed JSON value");
+        }
         out = value_;
         return parser.nextPosition();
     }
